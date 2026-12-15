@@ -341,6 +341,23 @@ def build_model(cfg=None):
     return keras.Model(inputs, outputs, name=cfg["name"])
 
 
+def load_cnn(path):
+    """Load a saved model. Models trained with mixed precision on a GPU are
+    rebuilt in float32 when there is no GPU, because float16 maths is very slow on CPU."""
+    import json as _json
+    import tensorflow as tf
+    model = tf.keras.models.load_model(path)
+    if tf.config.list_physical_devices("GPU"):
+        return model
+    cfg = _json.dumps(model.get_config())
+    if "mixed_float16" not in cfg:
+        return model
+    tf.keras.mixed_precision.set_global_policy("float32")
+    clean = model.__class__.from_config(_json.loads(cfg.replace("mixed_float16", "float32")))
+    clean.set_weights(model.get_weights())
+    return clean
+
+
 def make_optimizer(name, lr):
     from tensorflow import keras
     if name == "sgd":
@@ -468,11 +485,17 @@ def classify_proposals(model, img_rgb, props, batch_size=256, regressor=None, re
     probs = model.predict(batch, batch_size=batch_size, verbose=0)
     props = np.asarray(props, np.float32)[ok]
     if regressor is not None:
-        sel = np.where(probs[:, :BG_ID].max(axis=1) >= refine_min)[0]
-        if len(sel):
-            props = props.copy()
-            props[sel] = refine_boxes(regressor, img_rgb, props[sel], batch_size)
+        props = refine_scored(regressor, img_rgb, props, probs, refine_min, batch_size)
     return props, probs
+
+
+def refine_scored(regressor, img_rgb, props, probs, refine_min=0.05, batch_size=256):
+    """Box-regress only the proposals that look like an object; leave the rest."""
+    props = np.asarray(props, np.float32).copy()
+    sel = np.where(probs[:, :BG_ID].max(axis=1) >= refine_min)[0]
+    if len(sel):
+        props[sel] = refine_boxes(regressor, img_rgb, props[sel], batch_size)
+    return props
 
 
 def postprocess(props, probs, conf_threshold=0.6, nms_iou=0.3, per_class=True):
@@ -877,8 +900,7 @@ def load_regressor(paths):
     """The trained box regressor if notebook 09 has made one, else None."""
     p = paths.get("regressor")
     if p and os.path.exists(p):
-        import tensorflow as tf
-        return tf.keras.models.load_model(p)
+        return load_cnn(p)
     return None
 
 
