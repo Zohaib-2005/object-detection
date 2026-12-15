@@ -336,7 +336,7 @@ def build_model(cfg=None):
         x = layers.Dense(cfg["dense"], activation=cfg["activation"], name="dense1")(x)
     if cfg["dropout"]:
         x = layers.Dropout(cfg["dropout"], name="dropout")(x)
-    outputs = layers.Dense(NUM_CLASSES, activation="softmax", name="softmax")(x)
+    outputs = layers.Dense(NUM_CLASSES, activation="softmax", dtype="float32", name="softmax")(x)
     return keras.Model(inputs, outputs, name=cfg["name"])
 
 
@@ -598,7 +598,131 @@ def evaluate_map(all_dets, all_gts, iou_threshold=0.5):
 
 
 # ---------------------------------------------------------------------------
-# 8. Plot helpers
+# 8. Getting VOC onto the Colab disk, training helper, proposal mining
+# ---------------------------------------------------------------------------
+
+VOC_URLS = {
+    "VOCtrainval_06-Nov-2007.tar": [
+        "http://host.robots.ox.ac.uk/pascal/VOC/voc2007/VOCtrainval_06-Nov-2007.tar",
+        "https://pjreddie.com/media/files/VOCtrainval_06-Nov-2007.tar",
+    ],
+    "VOCtest_06-Nov-2007.tar": [
+        "http://host.robots.ox.ac.uk/pascal/VOC/voc2007/VOCtest_06-Nov-2007.tar",
+        "https://pjreddie.com/media/files/VOCtest_06-Nov-2007.tar",
+    ],
+}
+
+
+def prepare_voc(local_dir, tar_dir):
+    """Make sure VOC 2007 is unpacked under local_dir. Uses the copies kept in
+    Drive (tar_dir) and downloads only what is missing. Returns the VOC2007 folder."""
+    import tarfile
+    import urllib.request
+    voc_dir = os.path.join(local_dir, "VOCdevkit", "VOC2007")
+    if os.path.exists(os.path.join(voc_dir, "ImageSets", "Main", "test.txt")):
+        return voc_dir
+    os.makedirs(tar_dir, exist_ok=True)
+    for name, urls in VOC_URLS.items():
+        dest = os.path.join(tar_dir, name)
+        if not (os.path.exists(dest) and os.path.getsize(dest) > 100e6):
+            for url in urls:
+                try:
+                    print("Downloading", url)
+                    urllib.request.urlretrieve(url, dest + ".part")
+                    os.replace(dest + ".part", dest)
+                    break
+                except Exception as e:
+                    print("  failed:", e)
+            else:
+                raise RuntimeError("Could not download " + name)
+        print("Unpacking", name)
+        with tarfile.open(dest) as tar:
+            tar.extractall(local_dir)
+    return voc_dir
+
+
+def train(cfg, X_train, y_train, X_val, y_val, epochs=60, patience=10,
+          checkpoint_path=None, verbose=2):
+    """Build, compile and train one design. Returns (model, history dict, minutes)."""
+    import tensorflow as tf
+    set_seed()
+    tf.keras.backend.clear_session()
+    model = compile_model(build_model(cfg), cfg)
+    callbacks = [
+        tf.keras.callbacks.EarlyStopping(monitor="val_loss", patience=patience,
+                                         restore_best_weights=True, verbose=1),
+        tf.keras.callbacks.ReduceLROnPlateau(monitor="val_loss", factor=0.5,
+                                             patience=max(2, patience // 2 - 1), min_lr=1e-5, verbose=1),
+    ]
+    if checkpoint_path:
+        callbacks.append(tf.keras.callbacks.ModelCheckpoint(
+            checkpoint_path, monitor="val_loss", save_best_only=True, verbose=0))
+    t0 = time.time()
+    h = model.fit(X_train, y_train, validation_data=(X_val, y_val), epochs=epochs,
+                  batch_size=cfg.get("batch_size", 64), class_weight=class_weights(y_train),
+                  callbacks=callbacks, verbose=verbose)
+    hist = {k: [float(v) for v in vals] for k, vals in h.history.items()}
+    return model, hist, (time.time() - t0) / 60
+
+
+def mine_proposals(model, voc_dir, image_ids, rng, max_props=1000, pos_iou=0.6, neg_iou=0.3,
+                   pos_per_object=3, hard_neg_per_image=8, hard_score=0.3, log_every=100):
+    """Hard-example mining with Selective Search, as in R-CNN.
+
+    For each image, Selective Search proposals are compared with the ground truth:
+      - proposals with IoU >= pos_iou to an object of our classes become extra
+        positive crops of that class (they look exactly like what the detector sees)
+      - proposals with IoU < neg_iou to every object that the current model
+        still calls an object with score >= hard_score become "hard" background crops
+    Returns X, y of the new crops.
+    """
+    X, y = [], []
+    t0 = time.time()
+    for k, img_id in enumerate(image_ids):
+        objs = parse_voc_xml(os.path.join(voc_dir, "Annotations", img_id + ".xml"))
+        img = load_image_rgb(os.path.join(voc_dir, "JPEGImages", img_id + ".jpg"))
+        props = selective_search(img, max_proposals=max_props)
+        if len(props) == 0:
+            continue
+        all_boxes = np.array([o["box"] for o in objs], np.float32).reshape(-1, 4)
+        ious = np.stack([iou_many(b, props) for b in all_boxes], axis=1) if len(all_boxes) \
+            else np.zeros((len(props), 0))
+        # positives
+        for j, o in enumerate(objs):
+            if o["name"] not in CLASS_TO_ID or o["difficult"]:
+                continue
+            cand = np.where(ious[:, j] >= pos_iou)[0]
+            if len(cand):
+                for i in rng.choice(cand, min(pos_per_object, len(cand)), replace=False):
+                    c = crop_resize(img, props[i])
+                    if c is not None:
+                        X.append(c); y.append(CLASS_TO_ID[o["name"]])
+        # hard negatives
+        maxiou = ious.max(axis=1) if ious.shape[1] else np.zeros(len(props))
+        neg = np.where(maxiou < neg_iou)[0]
+        if len(neg):
+            neg = rng.choice(neg, min(300, len(neg)), replace=False)
+            p, probs = classify_proposals(model, img, props[neg])
+            obj_score = 1.0 - probs[:, BG_ID]
+            order = np.argsort(-obj_score)
+            for i in order[:hard_neg_per_image]:
+                if obj_score[i] < hard_score:
+                    break
+                c = crop_resize(img, p[i])
+                if c is not None:
+                    X.append(c); y.append(BG_ID)
+        if log_every and (k + 1) % log_every == 0:
+            print("  %d/%d images, %d new crops, %.0f s" % (k + 1, len(image_ids), len(X), time.time() - t0))
+    X = np.stack(X).astype(np.uint8) if X else np.zeros((0, CROP_SIZE, CROP_SIZE, 3), np.uint8)
+    return X, np.array(y, dtype=np.int64)
+
+
+# COCO uses the same names for all 8 of our classes.
+COCO_TO_OURS = {c: c for c in OBJECT_CLASSES}
+
+
+# ---------------------------------------------------------------------------
+# 9. Plot helpers
 # ---------------------------------------------------------------------------
 
 def plot_history(history, save_path=None):
