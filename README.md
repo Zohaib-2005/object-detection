@@ -32,10 +32,11 @@ The CNN is trained on object crops and background crops cut from **Pascal VOC 20
 
 ## Running it on Google Colab
 
-1. In Google Drive, create the folder `MyDrive/NN_CEP/` and upload `cnn_utils.py` into it.
-2. Open the notebooks in Colab (File › Open notebook › GitHub, or upload them). Set **Runtime › Change runtime type › T4 GPU**.
-3. Run the notebooks in order: **01 → 02 → 03 → 02 again** (to train the final design) **→ 04 → 05 → 06**.
-4. For the demo, put your own photos in `MyDrive/NN_CEP/my_scenes/` before running 05 and 06.
+1. Open the notebooks in Colab (File › Open notebook › GitHub, or upload them). Set **Runtime › Change runtime type › T4 GPU**.
+2. Run the notebooks in order: **01 → 02 → 03 → 02 again** (to train the final design) **→ 04 → 05 → 06**.
+3. For the demo, put your own photos in `MyDrive/NN_CEP/my_scenes/` before running 05 and 06.
+
+Each notebook connects Google Drive and writes its own copy of `cnn_utils.py` into `MyDrive/NN_CEP/`, so there is nothing to upload by hand. To change the shared code, edit `cnn_utils.py` here and rebuild the notebooks; an edit made only in Drive is overwritten the next time a notebook runs.
 
 All data, models, figures and metrics are saved under `MyDrive/NN_CEP/`, so a Colab disconnect loses nothing. Notebook 03 resumes where it stopped.
 
