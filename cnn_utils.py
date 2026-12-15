@@ -79,6 +79,7 @@ def get_paths(root):
     paths["metrics"] = os.path.join(paths["results"], "metrics.json")
     paths["experiments"] = os.path.join(paths["results"], "experiments.csv")
     paths["final_cfg"] = os.path.join(paths["results"], "final_config.json")
+    paths["regressor"] = os.path.join(paths["models"], "box_regressor.keras")
     return paths
 
 
@@ -451,8 +452,11 @@ def propose(img_rgb, method="selective_search", max_proposals=2000):
     return selective_search(img_rgb, max_proposals=max_proposals)
 
 
-def classify_proposals(model, img_rgb, props, batch_size=256):
+def classify_proposals(model, img_rgb, props, batch_size=256, regressor=None, refine_min=0.05):
     """Crop every proposal, resize it, and let the CNN score it.
+
+    If a box regressor is given, proposals that look like an object (best object
+    probability >= refine_min) are moved and resized by it (see refine_boxes).
     Returns (kept proposals, class probabilities (N, NUM_CLASSES))."""
     if len(props) == 0:
         return props, np.zeros((0, NUM_CLASSES), np.float32)
@@ -462,28 +466,47 @@ def classify_proposals(model, img_rgb, props, batch_size=256):
         return props[:0], np.zeros((0, NUM_CLASSES), np.float32)
     batch = np.stack([crops[i] for i in ok])
     probs = model.predict(batch, batch_size=batch_size, verbose=0)
-    return props[ok], probs
+    props = np.asarray(props, np.float32)[ok]
+    if regressor is not None:
+        sel = np.where(probs[:, :BG_ID].max(axis=1) >= refine_min)[0]
+        if len(sel):
+            props = props.copy()
+            props[sel] = refine_boxes(regressor, img_rgb, props[sel], batch_size)
+    return props, probs
 
 
-def postprocess(props, probs, conf_threshold=0.6, nms_iou=0.3):
-    """Keep confident non-background proposals, then per-class NMS."""
+def postprocess(props, probs, conf_threshold=0.6, nms_iou=0.3, per_class=True):
+    """Turn scored proposals into detections, then per-class NMS.
+
+    per_class=True: a proposal is a candidate for every object class whose own
+    probability reaches the threshold (it may also win for background). This finds
+    more objects at low thresholds. per_class=False: only the top class counts.
+    """
     dets = []
     if len(props) == 0:
         return dets
-    labels = probs.argmax(axis=1)
-    scores = probs.max(axis=1)
-    mask = (labels != BG_ID) & (scores >= conf_threshold)
-    for c in np.unique(labels[mask]):
-        idx = np.where(mask & (labels == c))[0]
-        for k in nms(props[idx], scores[idx], nms_iou):
-            i = idx[k]
-            dets.append({"label": CLASSES[int(c)], "score": float(scores[i]),
-                         "box": [float(v) for v in props[i]]})
+    if per_class:
+        for c in range(BG_ID):
+            idx = np.where(probs[:, c] >= conf_threshold)[0]
+            for k in nms(props[idx], probs[idx, c], nms_iou):
+                i = idx[k]
+                dets.append({"label": CLASSES[c], "score": float(probs[i, c]),
+                             "box": [float(v) for v in props[i]]})
+    else:
+        labels = probs.argmax(axis=1)
+        scores = probs.max(axis=1)
+        mask = (labels != BG_ID) & (scores >= conf_threshold)
+        for c in np.unique(labels[mask]):
+            idx = np.where(mask & (labels == c))[0]
+            for k in nms(props[idx], scores[idx], nms_iou):
+                i = idx[k]
+                dets.append({"label": CLASSES[int(c)], "score": float(scores[i]),
+                             "box": [float(v) for v in props[i]]})
     dets.sort(key=lambda d: -d["score"])
     return dets
 
 
-def detect(model, img_rgb, settings=None):
+def detect(model, img_rgb, settings=None, regressor=None):
     """Run the full detector on one RGB image.
 
     Returns (detections, info):
@@ -494,7 +517,7 @@ def detect(model, img_rgb, settings=None):
     t0 = time.time()
     props = propose(img_rgb, s["method"], s["max_proposals"])
     t1 = time.time()
-    props, probs = classify_proposals(model, img_rgb, props, s["batch_size"])
+    props, probs = classify_proposals(model, img_rgb, props, s["batch_size"], regressor)
     t2 = time.time()
     dets = postprocess(props, probs, s["conf_threshold"], s["nms_iou"])
     t3 = time.time()
@@ -715,6 +738,148 @@ def mine_proposals(model, voc_dir, image_ids, rng, max_props=1000, pos_iou=0.6, 
             print("  %d/%d images, %d new crops, %.0f s" % (k + 1, len(image_ids), len(X), time.time() - t0))
     X = np.stack(X).astype(np.uint8) if X else np.zeros((0, CROP_SIZE, CROP_SIZE, 3), np.uint8)
     return X, np.array(y, dtype=np.int64)
+
+
+# ---------------------------------------------------------------------------
+# 8b. Bounding-box regression (as in R-CNN): a second small CNN of our own that
+#     looks at a proposal (with a little context around it) and predicts how to
+#     move and resize it so it fits the object better.
+# ---------------------------------------------------------------------------
+
+REG_SIZE = 64                                     # crop size for the regressor
+REG_CONTEXT = 1.3                                 # the crop is 30% larger than the box
+REG_STD = np.array([0.1, 0.1, 0.2, 0.2], np.float32)   # target scaling, as in Fast R-CNN
+
+
+def box_to_cxcywh(b):
+    b = np.asarray(b, np.float32).reshape(-1, 4)
+    w, h = b[:, 2] - b[:, 0], b[:, 3] - b[:, 1]
+    return b[:, 0] + w / 2, b[:, 1] + h / 2, np.maximum(w, 1), np.maximum(h, 1)
+
+
+def encode_boxes(props, gts):
+    """Regression targets (tx, ty, tw, th) that turn each proposal into its ground truth."""
+    px, py, pw, ph = box_to_cxcywh(props)
+    gx, gy, gw, gh = box_to_cxcywh(gts)
+    t = np.stack([(gx - px) / pw, (gy - py) / ph, np.log(gw / pw), np.log(gh / ph)], axis=1)
+    return (t / REG_STD).astype(np.float32)
+
+
+def decode_boxes(props, t, img_w=None, img_h=None):
+    """Apply predicted targets to proposals -> refined (x1, y1, x2, y2) boxes."""
+    t = np.asarray(t, np.float32).reshape(-1, 4) * REG_STD
+    t[:, 2:] = np.clip(t[:, 2:], -1.0, 1.0)           # never grow or shrink more than e^1
+    px, py, pw, ph = box_to_cxcywh(props)
+    cx, cy = px + t[:, 0] * pw, py + t[:, 1] * ph
+    w, h = pw * np.exp(t[:, 2]), ph * np.exp(t[:, 3])
+    out = np.stack([cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2], axis=1)
+    if img_w is not None:
+        out[:, [0, 2]] = np.clip(out[:, [0, 2]], 0, img_w)
+        out[:, [1, 3]] = np.clip(out[:, [1, 3]], 0, img_h)
+    return out
+
+
+def context_crop(img, box, size=REG_SIZE, context=REG_CONTEXT):
+    """Crop a box enlarged by `context` (padded with zeros outside the image)."""
+    import cv2
+    h, w = img.shape[:2]
+    cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+    bw, bh = (box[2] - box[0]) * context, (box[3] - box[1]) * context
+    x1, y1, x2, y2 = [int(round(v)) for v in (cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2)]
+    if x2 - x1 < 2 or y2 - y1 < 2:
+        return np.zeros((size, size, 3), np.uint8)
+    pad = max(0, -x1, -y1, x2 - w, y2 - h)
+    if pad:
+        img = cv2.copyMakeBorder(img, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0)
+        x1, y1, x2, y2 = x1 + pad, y1 + pad, x2 + pad, y2 + pad
+    return cv2.resize(img[y1:y2, x1:x2], (size, size), interpolation=cv2.INTER_AREA)
+
+
+def perturb_box(box, img_w, img_h, rng, min_iou=0.45, tries=30):
+    """A random box around an object, like a rough Selective Search proposal."""
+    x1, y1, x2, y2 = box
+    bw, bh = x2 - x1, y2 - y1
+    for _ in range(tries):
+        dx, dy = rng.uniform(-0.3, 0.3, 2) * (bw, bh)
+        sw, sh = np.exp(rng.uniform(-0.4, 0.4, 2))
+        cx, cy = x1 + bw / 2 + dx, y1 + bh / 2 + dy
+        b = (max(0, cx - bw * sw / 2), max(0, cy - bh * sh / 2),
+             min(img_w, cx + bw * sw / 2), min(img_h, cy + bh * sh / 2))
+        if b[2] - b[0] >= 8 and b[3] - b[1] >= 8 and iou(b, box) >= min_iou:
+            return b
+    return None
+
+
+def make_regression_data(voc_dir, image_ids, rng, per_object=6, min_obj_size=20, log_every=1000):
+    """Crops of perturbed boxes around every object of our classes, with the
+    targets that would move each one back onto the object.
+    Returns X (N, REG_SIZE, REG_SIZE, 3) uint8, T (N, 4) float32, boxes, gt boxes."""
+    X, B, G = [], [], []
+    t0 = time.time()
+    for k, img_id in enumerate(image_ids):
+        objs = [o for o in parse_voc_xml(os.path.join(voc_dir, "Annotations", img_id + ".xml"))
+                if o["name"] in OBJECT_CLASSES and not o["difficult"]
+                and min(o["box"][2] - o["box"][0], o["box"][3] - o["box"][1]) >= min_obj_size]
+        if not objs:
+            continue
+        img = load_image_rgb(os.path.join(voc_dir, "JPEGImages", img_id + ".jpg"))
+        h, w = img.shape[:2]
+        for o in objs:
+            for _ in range(per_object):
+                b = perturb_box(o["box"], w, h, rng)
+                if b is not None:
+                    X.append(context_crop(img, b)); B.append(b); G.append(o["box"])
+        if log_every and (k + 1) % log_every == 0:
+            print("  %d/%d images, %d boxes, %.0f s" % (k + 1, len(image_ids), len(X), time.time() - t0))
+    B, G = np.array(B, np.float32), np.array(G, np.float32)
+    return np.stack(X).astype(np.uint8), encode_boxes(B, G), B, G
+
+
+REGRESSOR_CFG = {"filters": [32, 64, 128, 256], "convs_per_block": 2, "dense": 256,
+                 "dropout": 0.3, "lr": 1e-3, "batch_size": 128}
+
+
+def build_regressor(cfg=None):
+    """Our own CNN for box regression: conv blocks -> GAP -> dense -> 4 numbers."""
+    from tensorflow import keras
+    from tensorflow.keras import layers
+    cfg = {**REGRESSOR_CFG, **(cfg or {})}
+    inputs = keras.Input(shape=(REG_SIZE, REG_SIZE, 3), name="context_crop_uint8")
+    x = layers.Rescaling(1.0 / 255, name="scale_0_1")(inputs)
+    x = layers.RandomContrast(0.2, name="aug_contrast")(x)
+    for b, f in enumerate(cfg["filters"], start=1):
+        for k in range(cfg["convs_per_block"]):
+            x = layers.Conv2D(f, 3, padding="same", use_bias=False, name="r_conv%d_%d" % (b, k + 1))(x)
+            x = layers.BatchNormalization(name="r_conv%d_%d_bn" % (b, k + 1))(x)
+            x = layers.Activation("relu", name="r_conv%d_%d_relu" % (b, k + 1))(x)
+        x = layers.MaxPooling2D(2, name="r_pool%d" % b)(x)
+    x = layers.GlobalAveragePooling2D(name="r_gap")(x)
+    x = layers.Dense(cfg["dense"], activation="relu", name="r_dense1")(x)
+    x = layers.Dropout(cfg["dropout"], name="r_dropout")(x)
+    outputs = layers.Dense(4, dtype="float32", name="box_deltas")(x)
+    model = keras.Model(inputs, outputs, name="box_regressor")
+    model.compile(optimizer=keras.optimizers.Adam(cfg["lr"]), loss=keras.losses.Huber(1.0),
+                  metrics=["mae"])
+    return model
+
+
+def refine_boxes(regressor, img_rgb, boxes, batch_size=256):
+    """Move and resize boxes with the trained regressor."""
+    if len(boxes) == 0:
+        return np.asarray(boxes, np.float32).reshape(-1, 4)
+    crops = np.stack([context_crop(img_rgb, b) for b in boxes])
+    t = regressor.predict(crops, batch_size=batch_size, verbose=0)
+    h, w = img_rgb.shape[:2]
+    return decode_boxes(boxes, t, w, h)
+
+
+def load_regressor(paths):
+    """The trained box regressor if notebook 09 has made one, else None."""
+    p = paths.get("regressor")
+    if p and os.path.exists(p):
+        import tensorflow as tf
+        return tf.keras.models.load_model(p)
+    return None
 
 
 # COCO uses the same names for all 8 of our classes.

@@ -31,11 +31,12 @@ The CNN is trained on object crops and background crops cut from **Pascal VOC 20
 | `notebooks/06_app.ipynb` | Gradio dashboard for the demo: upload or webcam, detections, model performance page |
 | `notebooks/07_improve.ipynb` | Improvement rounds: more data, deeper and wider CNNs, hard-example mining; picks the final model by detection mAP |
 | `notebooks/08_random_scenes.ipynb` | Tests the detector on 300 cluttered MS-COCO photos it has never seen, plus your own photos |
+| `notebooks/09_box_regression.ipynb` | Trains a second CNN of our own that moves and resizes proposals to fit objects (R-CNN box regression), and measures its effect on mAP |
 
 ## Running it on Google Colab
 
 1. Open the notebooks in Colab (File › Open notebook › GitHub, or upload them). Set **Runtime › Change runtime type › T4 GPU**.
-2. Run the notebooks in order: **01 → 02** (baseline) **→ 07** (improvement rounds, picks the final model) **→ 04 → 05 → 08 → 06**. Notebook 03 is the one-setting-at-a-time ablation study for the report and can run any time after 01.
+2. Run the notebooks in order: **01 → 02** (baseline) **→ 07** (improvement rounds, picks the final model) **→ 09** (box regression) **→ 04 → 05 → 08 → 06**. Notebook 03 is the one-setting-at-a-time ablation study for the report and can run any time after 01.
 3. For the demo, put your own photos in `MyDrive/NN_CEP/my_scenes/` before running 05 and 06.
 
 Each notebook connects Google Drive and writes its own copy of `cnn_utils.py` into `MyDrive/NN_CEP/`, so there is nothing to upload by hand. To change the shared code, edit `cnn_utils.py` here and rebuild the notebooks; an edit made only in Drive is overwritten the next time a notebook runs.
