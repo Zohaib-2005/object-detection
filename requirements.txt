@@ -1,0 +1,8 @@
+# Google Colab already has most of these. For a local run:
+tensorflow>=2.16
+opencv-contrib-python>=4.8   # Selective Search (cv2.ximgproc)
+numpy
+scikit-learn
+matplotlib
+pandas
+gradio>=4.0
