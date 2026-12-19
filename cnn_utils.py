@@ -344,9 +344,10 @@ def build_model(cfg=None):
 
 def load_model_compat(path, compile=False):
     """Load a .keras file, also one saved by a newer Keras.
-    A newer Keras can write settings an older one does not know (for example
-    'input_axes' on GlorotUniform). On "unexpected keyword argument 'x'" the
-    setting 'x' is removed from the saved config and loading is tried again."""
+    Another Keras version can write settings this one does not know (for example
+    'input_axes' on GlorotUniform, or 'renorm' on BatchNormalization). Each
+    setting the error names is removed from the saved config, and loading is
+    tried again. Only settings are removed: the weights are not touched."""
     import json as _json, os as _os, re as _re, tempfile, zipfile
     import tensorflow as tf
     try:
@@ -367,12 +368,19 @@ def load_model_compat(path, compile=False):
             for v in o:
                 strip(v, key)
 
-    for _ in range(20):
-        m = _re.search(r"unexpected keyword argument '(\w+)'", err)
-        if not m or m.group(1) in dropped:
+    def unknown_keys(msg):
+        keys = _re.findall(r"unexpected keyword argument '(\w+)'", msg)
+        for group in _re.findall(r"Unrecognized keyword arguments[^{]*\{([^}]*)\}", msg):
+            keys += _re.findall(r"'(\w+)'\s*:", group)
+        return [k for k in keys if k not in dropped]
+
+    for _ in range(50):
+        keys = unknown_keys(err)
+        if not keys:
             raise RuntimeError("Could not load " + path + ": " + err[-500:])
-        dropped.add(m.group(1))
-        strip(cfg, m.group(1))
+        for k in keys:
+            dropped.add(k)
+            strip(cfg, k)
         files["config.json"] = _json.dumps(cfg).encode()
         tmp = _os.path.join(tempfile.mkdtemp(), "compat.keras")
         with zipfile.ZipFile(tmp, "w") as z:
