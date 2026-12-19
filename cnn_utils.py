@@ -342,12 +342,57 @@ def build_model(cfg=None):
     return keras.Model(inputs, outputs, name=cfg["name"])
 
 
+def load_model_compat(path, compile=False):
+    """Load a .keras file, also one saved by a newer Keras.
+    A newer Keras can write settings an older one does not know (for example
+    'input_axes' on GlorotUniform). On "unexpected keyword argument 'x'" the
+    setting 'x' is removed from the saved config and loading is tried again."""
+    import json as _json, os as _os, re as _re, tempfile, zipfile
+    import tensorflow as tf
+    try:
+        return tf.keras.models.load_model(path, compile=compile)
+    except (TypeError, ValueError) as e:
+        err = str(e)
+    with zipfile.ZipFile(path) as z:
+        files = {n: z.read(n) for n in z.namelist()}
+    cfg = _json.loads(files["config.json"])
+    dropped = set()
+
+    def strip(o, key):
+        if isinstance(o, dict):
+            o.pop(key, None)
+            for v in o.values():
+                strip(v, key)
+        elif isinstance(o, list):
+            for v in o:
+                strip(v, key)
+
+    for _ in range(20):
+        m = _re.search(r"unexpected keyword argument '(\w+)'", err)
+        if not m or m.group(1) in dropped:
+            raise RuntimeError("Could not load " + path + ": " + err[-500:])
+        dropped.add(m.group(1))
+        strip(cfg, m.group(1))
+        files["config.json"] = _json.dumps(cfg).encode()
+        tmp = _os.path.join(tempfile.mkdtemp(), "compat.keras")
+        with zipfile.ZipFile(tmp, "w") as z:
+            for n, b in files.items():
+                z.writestr(n, b)
+        try:
+            model = tf.keras.models.load_model(tmp, compile=compile)
+            print("Loaded", path, "after removing newer-Keras settings:", sorted(dropped))
+            return model
+        except (TypeError, ValueError) as e:
+            err = str(e)
+    raise RuntimeError("Could not load " + path + ": " + err[-500:])
+
+
 def load_cnn(path):
     """Load a saved model. Models trained with mixed precision on a GPU are
     rebuilt in float32 when there is no GPU, because float16 maths is very slow on CPU."""
     import json as _json
     import tensorflow as tf
-    model = tf.keras.models.load_model(path)
+    model = load_model_compat(path, compile=True)
     if tf.config.list_physical_devices("GPU"):
         return model
     cfg = _json.dumps(model.get_config())
@@ -784,7 +829,7 @@ def train(cfg, X_train, y_train, X_val, y_val, epochs=60, patience=10,
     tf.keras.backend.clear_session()
     with (strategy.scope() if strategy is not None else contextlib.nullcontext()):
         if init_model:
-            model = compile_model(tf.keras.models.load_model(init_model, compile=False), cfg)
+            model = compile_model(load_model_compat(init_model), cfg)
         else:
             model = compile_model(build_model(cfg), cfg)
     callbacks = [
