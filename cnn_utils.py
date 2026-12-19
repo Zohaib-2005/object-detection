@@ -773,15 +773,20 @@ def prepare_voc(local_dir, tar_dir):
 
 
 def train(cfg, X_train, y_train, X_val, y_val, epochs=60, patience=10,
-          checkpoint_path=None, verbose=2, strategy=None):
+          checkpoint_path=None, verbose=2, strategy=None, init_model=None):
     """Build, compile and train one design. Returns (model, history dict, minutes).
-    strategy: a tf.distribute strategy (e.g. MirroredStrategy for Kaggle's two GPUs)."""
+    strategy: a tf.distribute strategy (e.g. MirroredStrategy for Kaggle's two GPUs).
+    init_model: path of a saved model to start from (fine-tuning) instead of random
+    weights; its own layers are kept and cfg only sets the training settings."""
     import contextlib
     import tensorflow as tf
     set_seed()
     tf.keras.backend.clear_session()
     with (strategy.scope() if strategy is not None else contextlib.nullcontext()):
-        model = compile_model(build_model(cfg), cfg)
+        if init_model:
+            model = compile_model(tf.keras.models.load_model(init_model, compile=False), cfg)
+        else:
+            model = compile_model(build_model(cfg), cfg)
     callbacks = [
         tf.keras.callbacks.EarlyStopping(monitor="val_loss", patience=patience,
                                          restore_best_weights=True, verbose=1),
