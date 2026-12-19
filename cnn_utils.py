@@ -299,6 +299,7 @@ BASELINE_CFG = {
     "optimizer": "adam",
     "lr": 1e-3,
     "batch_size": 64,
+    "label_smoothing": 0.0,        # >0 softens the targets so the CNN is less over-confident
 }
 
 
@@ -371,8 +372,14 @@ def make_optimizer(name, lr):
 
 def compile_model(model, cfg=None):
     cfg = {**BASELINE_CFG, **(cfg or {})}
-    model.compile(optimizer=make_optimizer(cfg["optimizer"], cfg["lr"]),
-                  loss="sparse_categorical_crossentropy", metrics=["accuracy"])
+    from tensorflow import keras
+    loss = "sparse_categorical_crossentropy"
+    if cfg.get("label_smoothing"):
+        try:
+            loss = keras.losses.SparseCategoricalCrossentropy(label_smoothing=cfg["label_smoothing"])
+        except TypeError:      # older Keras: no label smoothing for integer labels
+            print("This Keras version has no label smoothing for integer labels; training without it.")
+    model.compile(optimizer=make_optimizer(cfg["optimizer"], cfg["lr"]), loss=loss, metrics=["accuracy"])
     return model
 
 
@@ -459,6 +466,9 @@ DETECT_DEFAULTS = {
     "nms_iou": 0.3,
     "max_proposals": 2000,
     "batch_size": 256,
+    "agnostic_iou": 0.5,            # one label per object: drop a box that overlaps a
+                                    # higher-scoring box of ANY class by more than this (None = off)
+    "contain_frac": 0.85,           # drop boxes on parts of a bigger box of the same kind (None = off)
 }
 
 
@@ -498,12 +508,44 @@ def refine_scored(regressor, img_rgb, props, probs, refine_min=0.05, batch_size=
     return props
 
 
-def postprocess(props, probs, conf_threshold=0.6, nms_iou=0.3, per_class=True):
+ANIMALS = {"dog", "cat", "bird"}
+
+
+def suppress_parts(dets, contain_frac=0.85):
+    """Drop a box that lies mostly (contain_frac of its area) inside a higher-scoring
+    box of the same class, or of another animal class. This removes boxes on parts
+    of an object (a dog's head boxed again as "dog" or "cat") but keeps, for example,
+    a bottle held by a person."""
+    kept = []
+    for d in dets:                                   # dets are sorted by score
+        x1, y1, x2, y2 = d["box"]
+        area = max(1e-9, (x2 - x1) * (y2 - y1))
+        part = False
+        for k in kept:
+            same = k["label"] == d["label"] or (k["label"] in ANIMALS and d["label"] in ANIMALS)
+            if not same:
+                continue
+            a1, b1, a2, b2 = k["box"]
+            inter = max(0.0, min(x2, a2) - max(x1, a1)) * max(0.0, min(y2, b2) - max(y1, b1))
+            if inter / area >= contain_frac:
+                part = True
+                break
+        if not part:
+            kept.append(d)
+    return kept
+
+
+def postprocess(props, probs, conf_threshold=0.6, nms_iou=0.3, per_class=True, agnostic_iou=None,
+                contain_frac=None):
     """Turn scored proposals into detections, then per-class NMS.
 
     per_class=True: a proposal is a candidate for every object class whose own
     probability reaches the threshold (it may also win for background). This finds
     more objects at low thresholds. per_class=False: only the top class counts.
+
+    agnostic_iou: after the per-class NMS, a second NMS over all classes together,
+    so one object keeps only its best label (no "dog" and "cat" on the same head).
+    contain_frac: also drop part-of-object boxes (see suppress_parts).
     """
     dets = []
     if len(props) == 0:
@@ -526,6 +568,12 @@ def postprocess(props, probs, conf_threshold=0.6, nms_iou=0.3, per_class=True):
                 dets.append({"label": CLASSES[int(c)], "score": float(scores[i]),
                              "box": [float(v) for v in props[i]]})
     dets.sort(key=lambda d: -d["score"])
+    if agnostic_iou and len(dets) > 1:
+        keep = nms(np.array([d["box"] for d in dets], np.float32),
+                   np.array([d["score"] for d in dets]), agnostic_iou)
+        dets = [dets[k] for k in sorted(keep)]
+    if contain_frac:
+        dets = suppress_parts(dets, contain_frac)
     return dets
 
 
@@ -542,7 +590,8 @@ def detect(model, img_rgb, settings=None, regressor=None):
     t1 = time.time()
     props, probs = classify_proposals(model, img_rgb, props, s["batch_size"], regressor)
     t2 = time.time()
-    dets = postprocess(props, probs, s["conf_threshold"], s["nms_iou"])
+    dets = postprocess(props, probs, s["conf_threshold"], s["nms_iou"], agnostic_iou=s.get("agnostic_iou"),
+                       contain_frac=s.get("contain_frac"))
     t3 = time.time()
     info = {"proposals": props, "n_proposals": int(len(props)),
             "ms_proposals": 1000 * (t1 - t0), "ms_cnn": 1000 * (t2 - t1),
@@ -659,6 +708,42 @@ VOC_URLS = {
 }
 
 
+VOC2012_URLS = {
+    "VOCtrainval_11-May-2012.tar": [
+        "http://host.robots.ox.ac.uk/pascal/VOC/voc2012/VOCtrainval_11-May-2012.tar",
+        "https://pjreddie.com/media/files/VOCtrainval_11-May-2012.tar",
+    ],
+}
+
+
+def prepare_voc2012(local_dir, tar_dir):
+    """Make sure VOC 2012 trainval (11,540 images) is unpacked under local_dir.
+    Returns the VOC2012 folder."""
+    import tarfile
+    import urllib.request
+    voc_dir = os.path.join(local_dir, "VOCdevkit", "VOC2012")
+    if os.path.exists(os.path.join(voc_dir, "ImageSets", "Main", "trainval.txt")):
+        return voc_dir
+    os.makedirs(tar_dir, exist_ok=True)
+    for name, urls in VOC2012_URLS.items():
+        dest = os.path.join(tar_dir, name)
+        if not (os.path.exists(dest) and os.path.getsize(dest) > 1e9):
+            for url in urls:
+                try:
+                    print("Downloading", url)
+                    urllib.request.urlretrieve(url, dest + ".part")
+                    os.replace(dest + ".part", dest)
+                    break
+                except Exception as e:
+                    print("  failed:", e)
+            else:
+                raise RuntimeError("Could not download " + name)
+        print("Unpacking", name)
+        with tarfile.open(dest) as tar:
+            tar.extractall(local_dir)
+    return voc_dir
+
+
 def prepare_voc(local_dir, tar_dir):
     """Make sure VOC 2007 is unpacked under local_dir. Uses the copies kept in
     Drive (tar_dir) and downloads only what is missing. Returns the VOC2007 folder."""
@@ -688,12 +773,15 @@ def prepare_voc(local_dir, tar_dir):
 
 
 def train(cfg, X_train, y_train, X_val, y_val, epochs=60, patience=10,
-          checkpoint_path=None, verbose=2):
-    """Build, compile and train one design. Returns (model, history dict, minutes)."""
+          checkpoint_path=None, verbose=2, strategy=None):
+    """Build, compile and train one design. Returns (model, history dict, minutes).
+    strategy: a tf.distribute strategy (e.g. MirroredStrategy for Kaggle's two GPUs)."""
+    import contextlib
     import tensorflow as tf
     set_seed()
     tf.keras.backend.clear_session()
-    model = compile_model(build_model(cfg), cfg)
+    with (strategy.scope() if strategy is not None else contextlib.nullcontext()):
+        model = compile_model(build_model(cfg), cfg)
     callbacks = [
         tf.keras.callbacks.EarlyStopping(monitor="val_loss", patience=patience,
                                          restore_best_weights=True, verbose=1),
