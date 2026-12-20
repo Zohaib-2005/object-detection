@@ -17,7 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))      # cnn_utils.py sits at the repository root
 import cnn_utils as U
 
-DEFAULT_MODEL_REPO = "Zohaib-2005/scene-object-detector-weights"
+DEFAULT_MODEL_REPO = "zohaib-altaf-ai/scene-object-detector-weights"
 MAX_SIDE = 800      # big phone photos are shrunk first so a CPU detection stays around 10-20 s
 
 st.set_page_config(page_title="Scene Object Detector", page_icon="📷", layout="wide")
