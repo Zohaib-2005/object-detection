@@ -181,6 +181,27 @@ def crop_resize(img, box, size=CROP_SIZE):
     return cv2.resize(img[y1:y2, x1:x2], (size, size), interpolation=cv2.INTER_AREA)
 
 
+def crop_ctx(img, box, context=1.0, size=CROP_SIZE):
+    """Crop a box with some of its surroundings: the crop is `context` times the box's
+    width and height, centred on it (parts outside the image are filled with black).
+    context 1.0 is exactly crop_resize, the crop the earlier models were trained on."""
+    if not context or context == 1.0:
+        return crop_resize(img, box, size)
+    import cv2
+    h, w = img.shape[:2]
+    x1, y1, x2, y2 = [float(v) for v in box]
+    x1, y1, x2, y2 = max(0.0, x1), max(0.0, y1), min(float(w), x2), min(float(h), y2)
+    if x2 - x1 < 2 or y2 - y1 < 2:
+        return None
+    cx, cy, bw, bh = (x1 + x2) / 2, (y1 + y2) / 2, (x2 - x1) * context, (y2 - y1) * context
+    X1, Y1, X2, Y2 = [int(round(v)) for v in (cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2)]
+    pad = max(0, -X1, -Y1, X2 - w, Y2 - h)
+    if pad:
+        img = cv2.copyMakeBorder(img, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0)
+        X1, Y1, X2, Y2 = X1 + pad, Y1 + pad, X2 + pad, Y2 + pad
+    return cv2.resize(img[Y1:Y2, X1:X2], (size, size), interpolation=cv2.INTER_AREA)
+
+
 def jitter_box(box, img_w, img_h, rng, max_shift=0.15):
     """A slightly shifted/scaled copy of a box, like an imprecise proposal."""
     x1, y1, x2, y2 = box
@@ -300,6 +321,7 @@ BASELINE_CFG = {
     "lr": 1e-3,
     "batch_size": 64,
     "label_smoothing": 0.0,        # >0 softens the targets so the CNN is less over-confident
+    "residual": False,             # True: each block adds its input back (a 1x1 conv matches the width)
 }
 
 
@@ -320,12 +342,20 @@ def build_model(cfg=None):
         x = layers.RandomContrast(0.2, name="aug_contrast")(x)
 
     for b, f in enumerate(cfg["filters"], start=1):
+        block_in = x
         for k in range(cfg["convs_per_block"]):
             name = "conv%d" % b if cfg["convs_per_block"] == 1 else "conv%d_%d" % (b, k + 1)
+            last = k == cfg["convs_per_block"] - 1
             x = layers.Conv2D(f, cfg["kernel"], padding="same",
                               use_bias=not cfg["batchnorm"], name=name)(x)
             if cfg["batchnorm"]:
                 x = layers.BatchNormalization(name=name + "_bn")(x)
+            if cfg.get("residual") and last:      # ResNet-style: add the block's input before the last activation
+                short = block_in
+                if block_in.shape[-1] != f:
+                    short = layers.Conv2D(f, 1, padding="same", use_bias=False, name="skip%d" % b)(block_in)
+                    short = layers.BatchNormalization(name="skip%d_bn" % b)(short)
+                x = layers.Add(name="add%d" % b)([x, short])
             x = layers.Activation(cfg["activation"], name=name + "_" + cfg["activation"])(x)
         if cfg["pool"] == "max":
             x = layers.MaxPooling2D(2, name="pool%d" % b)(x)
@@ -525,6 +555,7 @@ DETECT_DEFAULTS = {
     "cross_contain": None,          # drop a box lying mostly inside a higher-scoring box of ANY class (None = off)
     "temperature": 1.0,             # score calibration: softmax(log p / T); T > 1 spreads over-confident scores
     "tta": False,                   # also score the mirrored crop and average the two
+    "context": 1.0,                 # crop this many times the box size (must match how the CNN was trained)
 }
 
 
@@ -546,7 +577,8 @@ def calibrate(probs, temperature=1.0):
     return (e / e.sum(axis=1, keepdims=True)).astype(np.float32)
 
 
-def classify_proposals(model, img_rgb, props, batch_size=256, regressor=None, refine_min=0.05, tta=False):
+def classify_proposals(model, img_rgb, props, batch_size=256, regressor=None, refine_min=0.05, tta=False,
+                       context=1.0):
     """Crop every proposal, resize it, and let the CNN score it.
 
     If a box regressor is given, proposals that look like an object (best object
@@ -554,7 +586,7 @@ def classify_proposals(model, img_rgb, props, batch_size=256, regressor=None, re
     Returns (kept proposals, class probabilities (N, NUM_CLASSES))."""
     if len(props) == 0:
         return props, np.zeros((0, NUM_CLASSES), np.float32)
-    crops = [crop_resize(img_rgb, b) for b in props]
+    crops = [crop_ctx(img_rgb, b, context) for b in props]
     ok = [i for i, c in enumerate(crops) if c is not None]
     if not ok:
         return props[:0], np.zeros((0, NUM_CLASSES), np.float32)
@@ -661,7 +693,8 @@ def detect(model, img_rgb, settings=None, regressor=None):
     t0 = time.time()
     props = propose(img_rgb, s["method"], s["max_proposals"])
     t1 = time.time()
-    props, probs = classify_proposals(model, img_rgb, props, s["batch_size"], regressor, tta=s.get("tta", False))
+    props, probs = classify_proposals(model, img_rgb, props, s["batch_size"], regressor, tta=s.get("tta", False),
+                                      context=s.get("context", 1.0))
     probs = calibrate(probs, s.get("temperature", 1.0))
     t2 = time.time()
     dets = postprocess(props, probs, s["conf_threshold"], s["nms_iou"], agnostic_iou=s.get("agnostic_iou"),
@@ -1127,3 +1160,365 @@ def save_json(obj, path):
 def load_json(path):
     with open(path) as f:
         return json.load(f)
+
+
+# ---------------------------------------------------------------------------
+# 10. Improved training data and training (notebook 14)
+#     The data is first built as a list of box records (which image, which box,
+#     which label, what kind of example). Crops are cut from the records only
+#     after sampling, so the same records can be cropped with different context.
+# ---------------------------------------------------------------------------
+
+NEG_MAX_IOU = 0.3      # a background box overlaps no target object by this IoU or more
+NEG_MAX_INSIDE = 0.5   # ...and at most half of its own area lies inside any target object
+
+# What each training example is (kept with every record so the mix can be checked)
+KINDS = ["target", "random_bg", "nontarget_bg", "coco_bg", "mined_bg", "coco_target"]
+KIND = {k: i for i, k in enumerate(KINDS)}
+BG_KINDS = [KIND[k] for k in ("random_bg", "nontarget_bg", "coco_bg", "mined_bg")]
+
+
+def overlap_matrix(boxes, targets):
+    """IoU (N, M) and the share of each box's own area inside each target (N, M)."""
+    b = np.asarray(boxes, np.float32).reshape(-1, 4)
+    t = np.asarray(targets, np.float32).reshape(-1, 4)
+    if len(b) == 0 or len(t) == 0:
+        z = np.zeros((len(b), len(t)), np.float32)
+        return z, z
+    ix1 = np.maximum(b[:, None, 0], t[None, :, 0]); iy1 = np.maximum(b[:, None, 1], t[None, :, 1])
+    ix2 = np.minimum(b[:, None, 2], t[None, :, 2]); iy2 = np.minimum(b[:, None, 3], t[None, :, 3])
+    inter = np.clip(ix2 - ix1, 0, None) * np.clip(iy2 - iy1, 0, None)
+    ab = np.maximum((b[:, 2] - b[:, 0]) * (b[:, 3] - b[:, 1]), 1e-9)
+    at = (t[:, 2] - t[:, 0]) * (t[:, 3] - t[:, 1])
+    union = np.maximum(ab[:, None] + at[None, :] - inter, 1e-9)
+    return inter / union, inter / ab[:, None]
+
+
+def safe_negative_mask(boxes, target_boxes, max_iou=NEG_MAX_IOU, max_inside=NEG_MAX_INSIDE):
+    """True for each box that may be used as background: IoU below max_iou with EVERY
+    object of our 8 classes (difficult ones included), and at most max_inside of its
+    area inside any of them. Objects of other classes do not matter."""
+    n = len(np.asarray(boxes).reshape(-1, 4))
+    if len(np.asarray(target_boxes).reshape(-1, 4)) == 0:
+        return np.ones(n, bool)
+    ious, inside = overlap_matrix(boxes, target_boxes)
+    return (ious.max(axis=1) < max_iou) & (inside.max(axis=1) <= max_inside)
+
+
+def safe_random_boxes(target_boxes, img_w, img_h, rng, n=4, min_size=24, tries=80):
+    """Random background boxes that pass safe_negative_mask."""
+    out = []
+    for _ in range(tries):
+        if len(out) >= n:
+            break
+        side = rng.uniform(0.1, 0.6) * min(img_w, img_h)
+        aspect = rng.choice([0.5, 0.75, 1.0, 1.5, 2.0])
+        bw, bh = side * np.sqrt(aspect), side / np.sqrt(aspect)
+        if bw < min_size or bh < min_size or bw >= img_w or bh >= img_h:
+            continue
+        x1, y1 = rng.uniform(0, img_w - bw), rng.uniform(0, img_h - bh)
+        box = (x1, y1, x1 + bw, y1 + bh)
+        if safe_negative_mask([box], target_boxes)[0]:
+            out.append(box)
+    return out
+
+
+def empty_records():
+    return {"ds": [], "img": [], "box": [], "y": [], "kind": []}
+
+
+def add_record(rec, ds, img, box, y, kind):
+    rec["ds"].append(ds); rec["img"].append(img); rec["box"].append([float(v) for v in box])
+    rec["y"].append(int(y)); rec["kind"].append(int(kind))
+
+
+def finish_records(rec):
+    return {"ds": np.array(rec["ds"], dtype=object), "img": np.array(rec["img"], dtype=object),
+            "box": np.array(rec["box"], np.float32).reshape(-1, 4), "y": np.array(rec["y"], np.int64),
+            "kind": np.array(rec["kind"], np.int64)}
+
+
+def concat_records(*recs):
+    recs = [r for r in recs if r is not None and len(r["y"])]
+    if not recs:
+        return finish_records(empty_records())
+    return {k: np.concatenate([r[k] for r in recs]) for k in recs[0]}
+
+
+def take_records(rec, idx):
+    return {k: v[idx] for k, v in rec.items()}
+
+
+def voc_records(voc_dir, ds_name, image_ids, rng, jitter_copies=2, bg_per_image=4, nontarget_copies=1,
+                min_obj_size=20, nontarget_min_size=20, log_every=2000):
+    """Box records from VOC images.
+
+    - each non-difficult object of our 8 classes: its box + `jitter_copies` shifted boxes, labelled as the class
+    - each object of the 12 other VOC classes (cow, horse, sofa, motorbike, ...): its box + `nontarget_copies`
+      shifted boxes, labelled BACKGROUND, but only where safe_negative_mask allows it
+      (a rider on a horse keeps the horse box out of the background set)
+    - `bg_per_image` random boxes that pass safe_negative_mask, labelled background
+    """
+    rec = empty_records()
+    t0 = time.time()
+    for k, img_id in enumerate(image_ids):
+        root = ET.parse(os.path.join(voc_dir, "Annotations", img_id + ".xml")).getroot()
+        size = root.find("size")
+        w, h = int(float(size.find("width").text)), int(float(size.find("height").text))
+        objs = parse_voc_xml(os.path.join(voc_dir, "Annotations", img_id + ".xml"))
+        targets = np.array([o["box"] for o in objs if o["name"] in CLASS_TO_ID], np.float32).reshape(-1, 4)
+        for o in objs:
+            x1, y1, x2, y2 = o["box"]
+            side = min(x2 - x1, y2 - y1)
+            if o["name"] in CLASS_TO_ID:
+                if o["difficult"] or side < min_obj_size:
+                    continue
+                for b in [o["box"]] + [jitter_box(o["box"], w, h, rng) for _ in range(jitter_copies)]:
+                    add_record(rec, ds_name, img_id, b, CLASS_TO_ID[o["name"]], KIND["target"])
+            elif side >= nontarget_min_size:
+                cands = [o["box"]] + [jitter_box(o["box"], w, h, rng) for _ in range(nontarget_copies)]
+                for b, ok in zip(cands, safe_negative_mask(cands, targets)):
+                    if ok:
+                        add_record(rec, ds_name, img_id, b, BG_ID, KIND["nontarget_bg"])
+        for b in safe_random_boxes(targets, w, h, rng, n=bg_per_image):
+            add_record(rec, ds_name, img_id, b, BG_ID, KIND["random_bg"])
+        if log_every and (k + 1) % log_every == 0:
+            print("  %s %d/%d images, %d records, %.0f s" % (ds_name, k + 1, len(image_ids), len(rec["y"]), time.time() - t0))
+    return finish_records(rec)
+
+
+# ----- COCO (train2017 only: val2017 is kept for testing) -----
+
+COCO_OUR = set(OBJECT_CLASSES)    # COCO uses the same names for our 8 classes
+
+
+def coco_index(ann):
+    """From a COCO instances json -> {image_id: {"file", "w", "h", "objs": [{"name","box","crowd"}]}}"""
+    names = {c["id"]: c["name"] for c in ann["categories"]}
+    idx = {im["id"]: {"file": im["file_name"], "w": im["width"], "h": im["height"], "objs": []} for im in ann["images"]}
+    for a in ann["annotations"]:
+        x, y, bw, bh = a["bbox"]
+        idx[a["image_id"]]["objs"].append({"name": names[a["category_id"]], "box": (x, y, x + bw, y + bh),
+                                           "crowd": int(a.get("iscrowd", 0))})
+    return idx
+
+
+def coco_background_ids(idx):
+    """Images whose annotations (crowd regions included) contain none of our 8 classes.
+    Images with no annotations at all are left out: nobody checked what is in them."""
+    return sorted(i for i, im in idx.items() if im["objs"] and not any(o["name"] in COCO_OUR for o in im["objs"]))
+
+
+def verify_coco_background(idx, ids):
+    """Number of chosen background images that DO contain one of our classes (must be 0)."""
+    return sum(any(o["name"] in COCO_OUR for o in idx[i]["objs"]) for i in ids)
+
+
+def coco_records(idx, image_ids, rng, mode, per_image_bg=4, per_image_obj_bg=2, want=None, jitter_copies=1,
+                 min_obj_size=24):
+    """Box records from COCO train2017.
+    mode "bg":  a background-only image: random boxes + up to per_image_obj_bg of its
+                (non-target) object boxes, all labelled background.
+    mode "pos": objects of our classes (not crowd, at least min_obj_size) as positives, only for the
+                classes in `want` {class id: how many more records are wanted}; plus 2 safe random
+                background boxes."""
+    rec = empty_records()
+    for i in image_ids:
+        im = idx[i]
+        w, h = im["w"], im["h"]
+        targets = np.array([o["box"] for o in im["objs"] if o["name"] in COCO_OUR], np.float32).reshape(-1, 4)
+        if mode == "bg":
+            assert len(targets) == 0, "a COCO background image has an object of our classes"
+            others = [o["box"] for o in im["objs"] if not o["crowd"] and min(o["box"][2] - o["box"][0], o["box"][3] - o["box"][1]) >= 20]
+            if others:
+                for j in rng.permutation(len(others))[:per_image_obj_bg]:
+                    add_record(rec, "coco", im["file"], others[j], BG_ID, KIND["coco_bg"])
+            for b in safe_random_boxes(targets, w, h, rng, n=per_image_bg):
+                add_record(rec, "coco", im["file"], b, BG_ID, KIND["coco_bg"])
+        else:
+            for o in im["objs"]:
+                if o["name"] not in COCO_OUR or o["crowd"]:
+                    continue
+                c = CLASS_TO_ID[o["name"]]
+                if min(o["box"][2] - o["box"][0], o["box"][3] - o["box"][1]) < min_obj_size:
+                    continue
+                if want is not None and want.get(c, 0) <= 0:
+                    continue
+                for b in [o["box"]] + [jitter_box(o["box"], w, h, rng) for _ in range(jitter_copies)]:
+                    add_record(rec, "coco", im["file"], b, c, KIND["coco_target"])
+                if want is not None:
+                    want[c] -= 1 + jitter_copies
+            for b in safe_random_boxes(targets, w, h, rng, n=2):
+                add_record(rec, "coco", im["file"], b, BG_ID, KIND["coco_bg"])
+    return finish_records(rec)
+
+
+# ----- sampling -----
+
+def cap_positives(rec, cap, rng):
+    """At most `cap` records per object class; VOC records are kept before COCO ones."""
+    keep = []
+    for c in range(BG_ID):
+        idx = np.where(rec["y"] == c)[0]
+        voc = idx[rec["kind"][idx] == KIND["target"]]
+        coco = idx[rec["kind"][idx] != KIND["target"]]
+        voc = rng.permutation(voc)[:cap]
+        coco = rng.permutation(coco)[:max(0, cap - len(voc))]
+        keep += voc.tolist() + coco.tolist()
+    return take_records(rec, np.array(sorted(keep), np.int64))
+
+
+def mix_background(pos, bg_pool, bg_frac, order):
+    """Positives + the first n background records of a fixed random `order` of bg_pool,
+    with n chosen so background is bg_frac of the total. Because the order is fixed,
+    the 40% set is part of the 50% set, which is part of the 60% set."""
+    n_bg = int(round(len(pos["y"]) * bg_frac / (1.0 - bg_frac)))
+    if n_bg > len(order):
+        print("  only %d background records for the %d wanted" % (len(order), n_bg))
+    return concat_records(pos, take_records(bg_pool, order[:n_bg]))
+
+
+def object_class_weights(y):
+    """Per-example weights: object classes weighted inversely to their frequency (mean 1),
+    background always 1, so rare classes count more but background is never down-weighted."""
+    counts = np.bincount(y, minlength=NUM_CLASSES).astype(np.float64)[:BG_ID]
+    w = np.ones(NUM_CLASSES)
+    present = counts > 0
+    w[:BG_ID][present] = counts[present].mean() / counts[present]
+    return w[y].astype(np.float32), {CLASSES[c]: round(float(w[c]), 3) for c in range(NUM_CLASSES)}
+
+
+def record_summary(rec):
+    """Counts by class and by kind (for the checks and the report)."""
+    by_class = {CLASSES[c]: int((rec["y"] == c).sum()) for c in range(NUM_CLASSES)}
+    by_kind = {k: int((rec["kind"] == KIND[k]).sum()) for k in KINDS}
+    n = max(1, len(rec["y"]))
+    return {"n": int(len(rec["y"])), "bg_frac": round(by_class["background"] / n, 4),
+            "by_class": by_class, "by_kind": by_kind}
+
+
+def crop_records(rec, loaders, context=1.0, out=None, log_every=5000):
+    """Cut every record's crop (CROP_SIZE x CROP_SIZE uint8), reading each image once.
+    loaders: {ds name: function(image key) -> RGB image}. out: optional array (memmap) to fill.
+    Records whose box is too small give a black crop and are reported."""
+    n = len(rec["y"])
+    X = out if out is not None else np.zeros((n, CROP_SIZE, CROP_SIZE, 3), np.uint8)
+    groups = {}
+    for i, (ds, im) in enumerate(zip(rec["ds"], rec["img"])):
+        groups.setdefault((ds, im), []).append(i)
+    bad, t0, done_ = 0, time.time(), 0
+    for (ds, im), ii in groups.items():
+        img = loaders[ds](im)
+        for i in ii:
+            c = crop_ctx(img, rec["box"][i], context)
+            if c is None:
+                bad += 1
+            else:
+                X[i] = c
+        done_ += len(ii)
+        if log_every and done_ // log_every != (done_ - len(ii)) // log_every:
+            print("  %d/%d crops, %.0f s" % (done_, n, time.time() - t0))
+    if bad:
+        print("  %d records too small to crop (left black)" % bad)
+    return X
+
+
+# ----- losses -----
+
+def make_loss(cfg):
+    """cfg["loss"]: "ce" (plain cross-entropy), "smooth" (cross-entropy with label smoothing
+    cfg["label_smoothing"]) or "focal" (focal loss, gamma cfg["focal_gamma"], no smoothing).
+    All take one-hot labels, so label smoothing really is applied."""
+    from tensorflow import keras
+    kind = cfg.get("loss", "ce")
+    if kind == "smooth":
+        return keras.losses.CategoricalCrossentropy(label_smoothing=float(cfg.get("label_smoothing", 0.1)))
+    if kind == "focal":
+        return keras.losses.CategoricalFocalCrossentropy(alpha=float(cfg.get("focal_alpha", 0.25)),
+                                                         gamma=float(cfg.get("focal_gamma", 2.0)))
+    return keras.losses.CategoricalCrossentropy()
+
+
+def check_loss_active(loss, cfg):
+    """Prove the loss does what cfg says: for a perfectly confident correct prediction,
+    plain cross-entropy is ~0, but with label smoothing 0.1 over 9 classes it is about 1.4,
+    because the targets are 0.911 / 0.011 instead of 1 / 0. Returns (value, expected)."""
+    import tensorflow as tf
+    y = tf.one_hot([0, 3, BG_ID], NUM_CLASSES)
+    p = tf.clip_by_value(y, 1e-7, 1.0)
+    p = p / tf.reduce_sum(p, axis=1, keepdims=True)
+    got = float(loss(y, p))
+    kind = cfg.get("loss", "ce")
+    if kind == "smooth":
+        ls = float(cfg.get("label_smoothing", 0.1))
+        t = y.numpy() * (1 - ls) + ls / NUM_CLASSES
+        expected = float(np.mean(-np.sum(t * np.log(np.clip(p.numpy(), 1e-7, 1)), axis=1)))
+    else:
+        expected = 0.0
+    return got, expected
+
+
+def train_v2(cfg, X_train, y_train, X_val, y_val, epochs=40, patience=6, checkpoint_path=None,
+             verbose=2, strategy=None):
+    """Like train(), but with one-hot labels, the loss from make_loss(cfg), and
+    object_class_weights as per-example weights. Returns (model, history, minutes)."""
+    import contextlib
+    import tensorflow as tf
+    from tensorflow import keras
+    set_seed()
+    tf.keras.backend.clear_session()
+    with (strategy.scope() if strategy is not None else contextlib.nullcontext()):
+        model = build_model(cfg)
+        loss = make_loss(cfg)
+        model.compile(optimizer=make_optimizer(cfg.get("optimizer", "adam"), cfg.get("lr", 1e-3)), loss=loss,
+                      metrics=[keras.metrics.CategoricalAccuracy(name="accuracy")])
+    got, expected = check_loss_active(loss, cfg)
+    print("Loss check (%s): %.4f, expected %.4f" % (cfg.get("loss", "ce"), got, expected))
+    if cfg.get("loss") == "smooth":
+        assert abs(got - expected) < 1e-2 and got > 0.5, "label smoothing is NOT active"
+    sw, wmap = object_class_weights(y_train)
+    print("class weights:", wmap)
+    callbacks = [
+        tf.keras.callbacks.EarlyStopping(monitor="val_loss", patience=patience, restore_best_weights=True, verbose=1),
+        tf.keras.callbacks.ReduceLROnPlateau(monitor="val_loss", factor=0.5, patience=max(2, patience // 2),
+                                             min_lr=1e-5, verbose=1)]
+    if checkpoint_path:
+        callbacks.append(tf.keras.callbacks.ModelCheckpoint(checkpoint_path, monitor="val_loss",
+                                                            save_best_only=True, verbose=0))
+    t0 = time.time()
+    h = model.fit(X_train, keras.utils.to_categorical(y_train, NUM_CLASSES), sample_weight=sw,
+                  validation_data=(X_val, keras.utils.to_categorical(y_val, NUM_CLASSES)),
+                  epochs=epochs, batch_size=cfg.get("batch_size", 256), shuffle=True,
+                  callbacks=callbacks, verbose=verbose)
+    hist = {k: [float(v) for v in vals] for k, vals in h.history.items()}
+    return model, hist, (time.time() - t0) / 60
+
+
+# ----- hard-negative mining -----
+
+def mine_hard_negatives(model, items, rng, context=1.0, max_props=2000, per_image=8, hard_score=0.5,
+                        batch_size=512, log_every=500):
+    """Iterative hard-negative mining. items yields (ds name, image key, RGB image, target boxes[, proposals]).
+    Every Selective Search proposal that passes safe_negative_mask is scored by the CURRENT model;
+    the up to `per_image` proposals it most wrongly calls an object (object score >= hard_score)
+    become background records. Returns (records, scores)."""
+    rec, scores = empty_records(), []
+    t0 = time.time()
+    for k, item in enumerate(items):
+        ds, key, img, targets = item[:4]
+        props = item[4] if len(item) > 4 and item[4] is not None else selective_search(img, max_proposals=max_props)
+        if len(props) == 0:
+            continue
+        props = props[safe_negative_mask(props, targets)]
+        if len(props) == 0:
+            continue
+        p, probs = classify_proposals(model, img, props, batch_size=batch_size, context=context)
+        obj = 1.0 - probs[:, BG_ID]
+        for i in np.argsort(-obj)[:per_image]:
+            if obj[i] < hard_score:
+                break
+            add_record(rec, ds, key, p[i], BG_ID, KIND["mined_bg"])
+            scores.append(float(obj[i]))
+        if log_every and (k + 1) % log_every == 0:
+            print("  mined %d images, %d hard negatives, %.0f s" % (k + 1, len(rec["y"]), time.time() - t0))
+    return finish_records(rec), np.array(scores, np.float32)
