@@ -522,6 +522,9 @@ DETECT_DEFAULTS = {
     "agnostic_iou": 0.5,            # one label per object: drop a box that overlaps a
                                     # higher-scoring box of ANY class by more than this (None = off)
     "contain_frac": 0.85,           # drop boxes on parts of a bigger box of the same kind (None = off)
+    "cross_contain": None,          # drop a box lying mostly inside a higher-scoring box of ANY class (None = off)
+    "temperature": 1.0,             # score calibration: softmax(log p / T); T > 1 spreads over-confident scores
+    "tta": False,                   # also score the mirrored crop and average the two
 }
 
 
@@ -532,7 +535,18 @@ def propose(img_rgb, method="selective_search", max_proposals=2000):
     return selective_search(img_rgb, max_proposals=max_proposals)
 
 
-def classify_proposals(model, img_rgb, props, batch_size=256, regressor=None, refine_min=0.05):
+def calibrate(probs, temperature=1.0):
+    """Temperature scaling: softmax(log(p) / T). T > 1 makes the scores less extreme
+    without changing which class wins (fitted on validation proposals, notebook 13)."""
+    if not temperature or temperature == 1.0 or len(probs) == 0:
+        return probs
+    z = np.log(np.clip(probs, 1e-12, 1.0)) / float(temperature)
+    z -= z.max(axis=1, keepdims=True)
+    e = np.exp(z)
+    return (e / e.sum(axis=1, keepdims=True)).astype(np.float32)
+
+
+def classify_proposals(model, img_rgb, props, batch_size=256, regressor=None, refine_min=0.05, tta=False):
     """Crop every proposal, resize it, and let the CNN score it.
 
     If a box regressor is given, proposals that look like an object (best object
@@ -546,6 +560,8 @@ def classify_proposals(model, img_rgb, props, batch_size=256, regressor=None, re
         return props[:0], np.zeros((0, NUM_CLASSES), np.float32)
     batch = np.stack([crops[i] for i in ok])
     probs = model.predict(batch, batch_size=batch_size, verbose=0)
+    if tta:   # the mirrored crop must agree too: averaging removes many one-off false scores
+        probs = 0.5 * (probs + model.predict(batch[:, :, ::-1], batch_size=batch_size, verbose=0))
     props = np.asarray(props, np.float32)[ok]
     if regressor is not None:
         props = refine_scored(regressor, img_rgb, props, probs, refine_min, batch_size)
@@ -564,7 +580,7 @@ def refine_scored(regressor, img_rgb, props, probs, refine_min=0.05, batch_size=
 ANIMALS = {"dog", "cat", "bird"}
 
 
-def suppress_parts(dets, contain_frac=0.85):
+def suppress_parts(dets, contain_frac=0.85, any_class=False):
     """Drop a box that lies mostly (contain_frac of its area) inside a higher-scoring
     box of the same class, or of another animal class. This removes boxes on parts
     of an object (a dog's head boxed again as "dog" or "cat") but keeps, for example,
@@ -575,7 +591,7 @@ def suppress_parts(dets, contain_frac=0.85):
         area = max(1e-9, (x2 - x1) * (y2 - y1))
         part = False
         for k in kept:
-            same = k["label"] == d["label"] or (k["label"] in ANIMALS and d["label"] in ANIMALS)
+            same = any_class or k["label"] == d["label"] or (k["label"] in ANIMALS and d["label"] in ANIMALS)
             if not same:
                 continue
             a1, b1, a2, b2 = k["box"]
@@ -589,7 +605,7 @@ def suppress_parts(dets, contain_frac=0.85):
 
 
 def postprocess(props, probs, conf_threshold=0.6, nms_iou=0.3, per_class=True, agnostic_iou=None,
-                contain_frac=None):
+                contain_frac=None, cross_contain=None):
     """Turn scored proposals into detections, then per-class NMS.
 
     per_class=True: a proposal is a candidate for every object class whose own
@@ -599,6 +615,8 @@ def postprocess(props, probs, conf_threshold=0.6, nms_iou=0.3, per_class=True, a
     agnostic_iou: after the per-class NMS, a second NMS over all classes together,
     so one object keeps only its best label (no "dog" and "cat" on the same head).
     contain_frac: also drop part-of-object boxes (see suppress_parts).
+    cross_contain: drop a box lying mostly inside a higher-scoring box of any class
+    (a "bird" on a car's mirror, a "bottle" on a bird's body).
     """
     dets = []
     if len(props) == 0:
@@ -627,6 +645,8 @@ def postprocess(props, probs, conf_threshold=0.6, nms_iou=0.3, per_class=True, a
         dets = [dets[k] for k in sorted(keep)]
     if contain_frac:
         dets = suppress_parts(dets, contain_frac)
+    if cross_contain:
+        dets = suppress_parts(dets, cross_contain, any_class=True)
     return dets
 
 
@@ -641,10 +661,11 @@ def detect(model, img_rgb, settings=None, regressor=None):
     t0 = time.time()
     props = propose(img_rgb, s["method"], s["max_proposals"])
     t1 = time.time()
-    props, probs = classify_proposals(model, img_rgb, props, s["batch_size"], regressor)
+    props, probs = classify_proposals(model, img_rgb, props, s["batch_size"], regressor, tta=s.get("tta", False))
+    probs = calibrate(probs, s.get("temperature", 1.0))
     t2 = time.time()
     dets = postprocess(props, probs, s["conf_threshold"], s["nms_iou"], agnostic_iou=s.get("agnostic_iou"),
-                       contain_frac=s.get("contain_frac"))
+                       contain_frac=s.get("contain_frac"), cross_contain=s.get("cross_contain"))
     t3 = time.time()
     info = {"proposals": props, "n_proposals": int(len(props)),
             "ms_proposals": 1000 * (t1 - t0), "ms_cnn": 1000 * (t2 - t1),

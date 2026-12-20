@@ -82,9 +82,14 @@ with tab_detect:
         st.subheader("2. Detection settings")
         method = st.radio("Region proposals", list(METHODS),
                           index=0 if DEFAULTS["method"] == "selective_search" else 1)
-        conf = st.slider("Confidence threshold", 0.5, 0.999, float(DEFAULTS["conf_threshold"]), 0.001)
+        conf = st.slider("Confidence threshold", 0.05, 0.999, float(DEFAULTS["conf_threshold"]), 0.001)
         nms_iou = st.slider("NMS IoU threshold", 0.1, 0.9, float(DEFAULTS["nms_iou"]), 0.05)
-        max_props = st.selectbox("Max proposals per image", [500, 1000, 2000], index=0)
+        PROPS = [500, 1000, 2000]
+        max_props = st.selectbox("Max proposals per image", PROPS,
+                                 index=PROPS.index(DEFAULTS["max_proposals"]) if DEFAULTS["max_proposals"] in PROPS else 0)
+        DEFAULTS_NOTE = "Scores calibrated (T = %.1f), mirror check %s" % (DEFAULTS.get("temperature", 1.0),
+                                                                         "on" if DEFAULTS.get("tta") else "off")
+        st.caption(DEFAULTS_NOTE)
         show_props = st.checkbox("Show raw proposals")
         run = st.button("Run detection", type="primary", use_container_width=True)
 
