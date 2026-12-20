@@ -1,0 +1,9 @@
+# Streamlit Community Cloud installs these (this file sits next to streamlit_app.py).
+tensorflow-cpu==2.21.0
+opencv-contrib-python-headless
+huggingface_hub
+numpy
+pandas
+pillow
+matplotlib
+scikit-learn
