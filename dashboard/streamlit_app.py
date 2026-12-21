@@ -82,7 +82,8 @@ with tab_detect:
         st.subheader("2. Detection settings")
         method = st.radio("Region proposals", list(METHODS),
                           index=0 if DEFAULTS["method"] == "selective_search" else 1)
-        conf = st.slider("Confidence threshold", 0.05, 0.999, float(DEFAULTS["conf_threshold"]), 0.001)
+        conf = st.slider("Confidence threshold", 0.05, 0.999, min(float(DEFAULTS["conf_threshold"]), 0.999), 0.001,
+                         format="%.3f")
         nms_iou = st.slider("NMS IoU threshold", 0.1, 0.9, float(DEFAULTS["nms_iou"]), 0.05)
         PROPS = [500, 1000, 2000]
         max_props = st.selectbox("Max proposals per image", PROPS,
@@ -100,7 +101,7 @@ with tab_detect:
         image = np.asarray(image, dtype=np.uint8)
         if run:
             with st.spinner("Detecting objects..."):
-                dets, info = U.detect(model, image, {"method": METHODS[method], "conf_threshold": conf,
+                dets, info = U.detect(model, image, {**DEFAULTS, "method": METHODS[method], "conf_threshold": conf,
                                                      "nms_iou": nms_iou, "max_proposals": int(max_props)},
                                       regressor=REG)
             drawn = U.draw_detections(image, dets, proposals=info["proposals"] if show_props else None)
@@ -146,6 +147,10 @@ with tab_perf:
     k2.metric("Macro F1", fmt(c.get("macro_f1"), ".3f"))
     k3.metric("Detection mAP@0.5", fmt(d.get("mAP50"), ".3f"))
     k4.metric("Parameters", fmt(c.get("params"), ","))
+    if "precision" in d:
+        st.caption("Detection on %s at the dashboard settings: precision %s, recall %s, %s false boxes per image."
+                   % (d.get("test_set", "the test set"), fmt(d.get("precision"), ".2f"), fmt(d.get("recall"), ".2f"),
+                      fmt(d.get("false_per_image"), ".2f")))
     show_figure("learning_curves.png", "Accuracy and loss per epoch")
     a, b = st.columns(2)
     with a:
@@ -160,11 +165,12 @@ with tab_perf:
                                     "AP@0.5": round(ap[k], 3) if k in ap else None} for k, v in per.items()]),
                      hide_index=True, use_container_width=True)
     st.subheader("Architecture comparison experiments")
-    show_figure("experiments.png", "Best validation accuracy per setting")
+    show_figure("experiments.png", "Comparison of the experiments on the same validation data")
     if os.path.exists(P["experiments"]):
         df = pd.read_csv(P["experiments"])
         cols = [k for k in ["group", "setting", "best_val_acc", "test_acc", "train_val_gap", "params",
-                            "sec_per_epoch"] if k in df.columns]
+                            "sec_per_epoch", "name", "note", "val_crop_acc", "val_mAP50", "precision", "recall",
+                            "false_per_scene", "best_conf"] if k in df.columns]
         st.dataframe(df[cols], hide_index=True, use_container_width=True)
     with st.expander("Network architecture (model.summary)"):
         buf = io.StringIO()
